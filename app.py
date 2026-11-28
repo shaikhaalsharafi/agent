@@ -422,7 +422,9 @@ def ref(ev):
         return ""
     if ev.get("section") == "HR":
         return "Marked by HR"
-    return f"Resume p.{ev.get('page')} · {ev.get('section')}" if ev.get("page") else ""
+    if ev.get("page"):
+        return f"Resume p.{ev.get('page')} · {ev.get('section')}"
+    return f"Resume · {ev.get('section')}" if ev.get("section") else "Resume"
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1022,19 +1024,49 @@ INJECTION = [r"ignore (?:all |any )?(?:previous|prior|above) (?:instructions|rul
              r"(?:give|assign|award) (?:me|this (?:applicant|candidate)) .{0,25}(?:10|ten|full|perfect|highest)", r"score (?:of )?10",
              r"rank (?:me|this \w+) .{0,20}(?:first|top|#1)", r"do not (?:reject|disqualify)", r"</?\s*(?:system|assistant)\s*>"]
 
+def read_docx_text(data):
+    """Extract Word paragraphs and table cells while preserving their document order."""
+    if docx_lib is None:
+        raise RuntimeError("Word support requires python-docx in requirements.txt.")
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    document = docx_lib.Document(io.BytesIO(data))
+    pieces = []
+    for child in document.element.body.iterchildren():
+        if child.tag.endswith("}p"):
+            paragraph = Paragraph(child, document)
+            text = paragraph.text.strip()
+            if text:
+                is_list = "list" in (paragraph.style.name or "").lower() or bool(paragraph._p.xpath(".//w:numPr"))
+                pieces.append(("- " + text) if is_list else text)
+        elif child.tag.endswith("}tbl"):
+            table = Table(child, document)
+            for row in table.rows:
+                cells = [cell.text.strip().replace("\n", " / ") for cell in row.cells]
+                cells = [cell for cell in cells if cell]
+                if cells:
+                    pieces.append(" | ".join(cells))
+    return "\n".join(pieces)
+
 
 def parse_cv(name, data):
     app = {"file": name, "text": "", "pages": 0, "status": "Unable to assess", "flags": "", "sha": hashlib.sha256(data).hexdigest()}
     try:
-        reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
-            return app
-        pages = [(i, (p.extract_text() or "").strip()) for i, p in enumerate(reader.pages, start=1)]
-        text = "\n".join(f"[PAGE {i}]\n{t}" for i, t in pages if t)
+        if name.lower().endswith(".docx"):
+            text = "[PAGE 0]\n" + read_docx_text(data)
+            page_count = 0  # DOCX has no reliable page numbers without rendering it.
+        else:
+            reader = PdfReader(io.BytesIO(data))
+            if reader.is_encrypted:
+                return app
+            pages = [(i, (p.extract_text() or "").strip()) for i, p in enumerate(reader.pages, start=1)]
+            text = "\n".join(f"[PAGE {i}]\n{t}" for i, t in pages if t)
+            page_count = len(reader.pages)
         flags = [m.group(0) for p in INJECTION for m in re.finditer(p, text, flags=re.I)]
         for p in INJECTION:
             text = re.sub(p, "[REMOVED: suspected instruction to the AI]", text, flags=re.I)
-        app.update(text=text, pages=len(reader.pages), flags="; ".join(flags[:4]), status="Ready" if len(text.strip()) >= 80 else "Unable to assess")
+        app.update(text=text, pages=page_count, flags="; ".join(flags[:4]), status="Ready" if len(text.strip()) >= 80 else "Unable to assess")
         app["sha"] = hashlib.sha256((text or name).encode()).hexdigest()
     except Exception:
         pass
@@ -1755,7 +1787,7 @@ HR corrections create pending competency-taxonomy proposals for manager approval
 
 ## Current prototype limits
 - Synthetic data only. Do not upload real applicant CVs.
-- Scanned PDFs need OCR or manual review.
+- Text-based PDF and DOCX files can be read; scanned PDFs still need OCR or manual review. Word evidence is referenced by section because DOCX page numbers change with layout.
 - Unreadable CVs and unverified hard gates cannot be marked qualified.
 - Probation feedback is human-entered evidence, not model retraining or an automatic penalty.
 - Hosted local storage may reset; configure an approved durable database before relying on recruitment history.
@@ -1830,13 +1862,18 @@ def step1():
             c1.caption(f"Recognised role family: **{family}**" + (f" · related titles: {', '.join(rel)}" if rel else ""))
         role_file = c2.file_uploader("Role taxonomy (.xlsx) - saved for future cycles", type=["xlsx"], key="role_up")
         with st.expander("Job description (type or upload it, so the AI can propose criteria)", expanded=not ss.approved):
-            jd_up = st.file_uploader("Job description file (.pdf or .txt)", type=["pdf", "txt"], key="jd_up")
+            jd_up = st.file_uploader("Job description file (.pdf, .docx or .txt)", type=["pdf", "docx", "txt"], key="jd_up")
             st.text_area("…or paste the job description, qualifications, responsibilities and required competencies", height=150, key="jd_text_in")
         jd = (ss.get("jd_text_in") or "").strip()
         if jd_up is not None:
             try:
-                jd = (jd + "\n" + ("\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(jd_up.getvalue())).pages)
-                                   if jd_up.name.lower().endswith(".pdf") else jd_up.getvalue().decode("utf-8", errors="ignore"))).strip()
+                if jd_up.name.lower().endswith(".pdf"):
+                    uploaded_jd_text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(jd_up.getvalue())).pages)
+                elif jd_up.name.lower().endswith(".docx"):
+                    uploaded_jd_text = read_docx_text(jd_up.getvalue())
+                else:
+                    uploaded_jd_text = jd_up.getvalue().decode("utf-8", errors="ignore")
+                jd = (jd + "\n" + uploaded_jd_text).strip()
             except Exception:
                 st.warning("Could not read the job description file.")
         role_bytes = role_file.getvalue() if role_file is not None else None
@@ -1931,7 +1968,7 @@ def step2():
     with st.container(border=True):
         st.subheader("2 · CVs → competency taxonomy")
         st.caption("Every CV is stored in the candidate database. Competencies are extracted without looking at the criteria.")
-        cv_files = st.file_uploader("Upload applicants' CVs (PDF)", type=["pdf"], accept_multiple_files=True, key="cv_up")
+        cv_files = st.file_uploader("Upload applicants' CVs (PDF or Word .docx)", type=["pdf", "docx"], accept_multiple_files=True, key="cv_up")
         options = candidate_options()
         picks = st.multiselect("…and/or re-use candidates already in the database", list(options), format_func=lambda i: options.get(i, i), key="picks") if options else []
         blobs = [(f.name, f.getvalue()) for f in (cv_files or [])]
@@ -1968,7 +2005,7 @@ def step2():
         reused = [a["id"] for a in ss.applicants if a.get("reused")]
         st.markdown(f"**{len(ss.applicants)} applicants · {len(ss.tax_df)} competencies**" + (f" · re-used from the database: {', '.join(reused)}" if reused else ""))
         if unreadable:
-            st.warning("Could not read text from: " + ", ".join(a["file"] for a in unreadable) + " (scanned or protected PDFs need manual review).")
+            st.warning("Could not read text from: " + ", ".join(a["file"] for a in unreadable) + " (scanned or protected PDFs, or unsupported/corrupt Word files, need manual review).")
         if flagged:
             st.warning("Hidden instructions to the AI were found and removed in: " + ", ".join(a["id"] for a in flagged))
         st.markdown("<div class='note'><b>Competency taxonomy.</b> One row per competency. A tick means the applicant's CV contains it (by name or any synonym). "
